@@ -1,0 +1,139 @@
+package oauth2
+
+import basex
+import octets
+import sha2
+import std.bytes
+import std.concurrent
+import std.text
+import uri
+
+// A login that has begun. Keep it until the person comes back, in a place that
+// belongs to them, such as their session. All of it is needed then, and nobody
+// else may see `Verifier`.
+@concurrent.Transferable()
+struct Login {
+    // Holds the address of the page to send the person to.
+    Address String
+    // Holds what the person has to bring back.
+    State String
+    // Holds the secret that shows the server that the one who began the login
+    // is the one who ends it.
+    Verifier String
+
+    // Returns the code from the address that the person came back to. It may be
+    // the whole address or only what follows its question mark.
+    fn Code(self, address String, server Server) Result<String, Error> {
+        const data = octets.FromText(address)
+        var start usize = 0
+        match data.Find(63, 0) {
+            Some(mark): {
+                start = mark + 1
+            }
+            None: {}
+        }
+        const words = data.Part(start, data.Len()).Text() else {
+            return .Err(forged("the address is not a text"))
+        }
+        const query = uri.ParseQuery(beforeHash(words))
+        const state = query.At("state") else {
+            return .Err(forged("there is no state"))
+        }
+        if self.State == "" || !isSame(state, self.State) {
+            return .Err(forged("the state is another one"))
+        }
+        const issuer = partOr(query, "iss")
+        const isOther = issuer != "" && issuer != server.Issuer
+        if server.Issuer != "" && isOther {
+            return .Err(forged("another server sent it"))
+        }
+        const reason = partOr(query, "error")
+        if reason != "" {
+            const words = partOr(query, "error_description")
+            const fault = Fault { Code = reason Words = words Status = 0 }
+            return .Err(.Refused(fault = fault))
+        }
+        const code = query.At("code") else {
+            return .Err(forged("there is no code"))
+        }
+        .Ok(code)
+    }
+}
+
+fn partOr(query uri.Query, name String) String {
+    const found = query.At(name) else {
+        return ""
+    }
+    found
+}
+
+fn beforeHash(words String) String {
+    const data = octets.FromText(words)
+    const mark = data.Find(35, 0) else {
+        return text.Copy(words)
+    }
+    const out = data.Part(0, mark).Text() else {
+        return ""
+    }
+    out
+}
+
+// Compares two texts in a time that does not tell where they differ.
+fn isSame(left String, right String) bool {
+    const one = octets.FromText(left)
+    const two = octets.FromText(right)
+    if one.Len() != two.Len() return false
+    var rest u64 = 0
+    var at usize = 0
+    while at < one.Len() {
+        rest = rest | (one.At(at) ^ two.At(at))
+        at += 1
+    }
+    rest == 0
+}
+
+// Returns a text that nobody can guess, with 43 letters.
+fn RandomWord() String {
+    const drawn = bytes.Random(32) else {
+        panic("the system gives no random bytes")
+    }
+    basex.Encode(octets.FromBytes(drawn), .Base64URL)
+}
+
+// Returns what stands for a verifier in an address: its hash.
+fn challengeOf(verifier String) String {
+    const hash = sha2.Sum(.SHA256, bytes.FromText(verifier))
+    basex.Encode(octets.FromBytes(hash), .Base64URL)
+}
+
+// Begins a login. The scopes, with blanks between them, tell what the program
+// wants to do. `more` has parameters that only some servers know, such as
+// `prompt` or `access_type`.
+fn Begin(config Config, scopes String, more uri.Query) Login {
+    const state = RandomWord()
+    const verifier = RandomWord()
+    var query = uri.NewQuery()
+    query.Add("response_type", "code")
+    query.Add("client_id", config.Id)
+    if config.Redirect != "" {
+        query.Add("redirect_uri", config.Redirect)
+    }
+    if scopes != "" {
+        query.Add("scope", scopes)
+    }
+    query.Add("state", state)
+    query.Add("code_challenge", challengeOf(verifier))
+    query.Add("code_challenge_method", "S256")
+    more.Each(fn(name String, value String) void capture(&query) {
+        query.Set(name, value)
+    })
+    var mark = "?"
+    if text.Contains(config.Server.Authorize, "?") {
+        mark = "&"
+    }
+    Login {
+        Address = config.Server.Authorize + mark + query.Text()
+        State = state
+        Verifier = verifier
+    }
+}

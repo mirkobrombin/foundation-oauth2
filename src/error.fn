@@ -1,0 +1,75 @@
+package oauth2
+
+import fetch
+import std.concurrent
+import std.text
+
+// Tells why there is no token.
+enum Error {
+    // The server said no.
+    Refused(fault Fault)
+    // The server could not be asked.
+    Web(error fetch.Error)
+    // The server gave an answer that makes no sense, for the reason given.
+    Damaged(reason String)
+    // Somebody came back from the login page with other values than those that
+    // were sent there. It may be an attack, so nothing may be done with them.
+    Forged(reason String)
+    // The server has no address for what was asked.
+    Unsupported
+    // Nobody confirmed the login on another device in time.
+    Late
+    // The token is too old, and there is nothing to get a new one with.
+    Expired
+    // The client was closed.
+    Gone
+}
+
+// Tells why a server said no.
+@concurrent.Transferable()
+struct Fault {
+    // Holds the name of the reason, such as `invalid_grant` when a code or a
+    // refresh token is not good any more, or `access_denied` when somebody did
+    // not agree.
+    Code String
+    // Holds what the server says about it, or nothing.
+    Words String
+    // Holds the number of the answer, such as 400, or zero when it came with
+    // the address.
+    Status u64
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Refused(fault): "the server said no: " + faultWords(fault)
+        Web(error): fetch.Reason(error)
+        Damaged(reason): "the answer is wrong: " + reason
+        Forged(reason): "the login cannot be trusted: " + reason
+        Unsupported: "the server has no address for this"
+        Late: "nobody confirmed the login in time"
+        Expired: "the token is too old"
+        Gone: "the client is gone"
+    }
+}
+
+fn faultWords(fault Fault) String {
+    if fault.Words == "" return text.Copy(fault.Code)
+    fault.Code + ", " + fault.Words
+}
+
+// Tells whether a server refused for a reason, such as `invalid_grant`.
+fn IsRefused(error Error, code String) bool {
+    match error {
+        Refused(fault): fault.Code == code
+        _: false
+    }
+}
+
+fn damaged(reason String) Error {
+    .Damaged(reason = text.Copy(reason))
+}
+
+fn forged(reason String) Error {
+    .Forged(reason = text.Copy(reason))
+}

@@ -1,0 +1,155 @@
+package oauth2
+
+import fetch
+import std.concurrent
+import std.text
+
+// Holds the addresses of a server that gives tokens. Those that it does not
+// have are empty.
+@concurrent.Transferable()
+struct Server {
+    // Holds the page where people log in and agree.
+    Authorize String
+    // Holds where tokens come from.
+    Token String
+    // Holds where a login on another device begins.
+    Device String
+    // Holds where tokens are given back.
+    Revoke String
+    // Holds where one can ask about a token.
+    Introspect String
+    // Holds the name that the server gives itself, such as
+    // `https://accounts.google.com`. When it is not empty, a login that comes
+    // from a server with another name is refused.
+    Issuer String
+
+    // Returns the same addresses again.
+    fn Copy(self) Server {
+        Server {
+            Authorize = text.Copy(self.Authorize)
+            Token = text.Copy(self.Token)
+            Device = text.Copy(self.Device)
+            Revoke = text.Copy(self.Revoke)
+            Introspect = text.Copy(self.Introspect)
+            Issuer = text.Copy(self.Issuer)
+        }
+    }
+}
+
+// Returns a server with nothing but the two addresses that all have.
+fn NewServer(authorize String, token String) Server {
+    Server {
+        Authorize = text.Copy(authorize)
+        Token = text.Copy(token)
+        Device = ""
+        Revoke = ""
+        Introspect = ""
+        Issuer = ""
+    }
+}
+
+// Returns the server of Google.
+fn Google() Server {
+    var out = NewServer(
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        "https://oauth2.googleapis.com/token"
+    )
+    out.Device = "https://oauth2.googleapis.com/device/code"
+    out.Revoke = "https://oauth2.googleapis.com/revoke"
+    out
+}
+
+// Returns the server of GitHub.
+fn GitHub() Server {
+    var out = NewServer(
+        "https://github.com/login/oauth/authorize",
+        "https://github.com/login/oauth/access_token"
+    )
+    out.Device = "https://github.com/login/device/code"
+    out
+}
+
+// Returns a server of GitLab, such as `https://gitlab.com`.
+fn GitLab(address String) Server {
+    const start = address + "/oauth/"
+    var out = NewServer(start + "authorize", start + "token")
+    out.Device = start + "authorize_device"
+    out.Revoke = start + "revoke"
+    out.Introspect = start + "introspect"
+    out
+}
+
+// Returns the server of Microsoft for a tenant. `common` stands for all
+// accounts.
+fn Microsoft(tenant String) Server {
+    const start = "https://login.microsoftonline.com/" + tenant +
+        "/oauth2/v2.0/"
+    var out = NewServer(start + "authorize", start + "token")
+    out.Device = start + "devicecode"
+    out
+}
+
+// Tells how a program shows the server who it is.
+enum Proof {
+    // It sends its name and its secret as a password. This is what all servers
+    // should know.
+    Header
+    // It sends both next to the question, for servers that want it so.
+    Body
+}
+
+// Holds what the server knows about this program.
+@concurrent.Transferable()
+struct Config {
+    // Holds the addresses of the server.
+    Server Server
+    // Holds the name that the server gave to this program.
+    Id String
+    // Holds the secret that belongs to it. It is empty for programs that
+    // cannot keep one, such as those on the computers of others.
+    Secret String
+    // Tells how the secret is sent.
+    Proof Proof
+    // Holds the address that people come back to after the login. The server
+    // has to know it.
+    Redirect String
+    // Tells how the server is reached.
+    Web fetch.Config
+
+    // Returns the same settings again.
+    fn Copy(self) Config {
+        Config {
+            Server = self.Server.Copy()
+            Id = text.Copy(self.Id)
+            Secret = text.Copy(self.Secret)
+            Proof = copyProof(self.Proof)
+            Redirect = text.Copy(self.Redirect)
+            Web = self.Web.Copy()
+        }
+    }
+}
+
+fn copyProof(proof Proof) Proof {
+    match proof {
+        Header: .Header
+        Body: .Body
+    }
+}
+
+// Returns the settings for a program with a name and a secret, which may be
+// empty.
+fn NewConfig(
+    server Server,
+    id String,
+    secret String,
+    redirect String
+) Config {
+    Config {
+        Server = server.Copy()
+        Id = text.Copy(id)
+        Secret = text.Copy(secret)
+        Proof = .Header
+        Redirect = text.Copy(redirect)
+        Web = fetch.Usual()
+    }
+}

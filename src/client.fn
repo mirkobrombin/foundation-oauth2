@@ -1,0 +1,390 @@
+package oauth2
+
+import basex
+import fetch
+import jsontree
+import octets
+import std.concurrent
+import std.text
+import std.time
+import stream
+import uri
+
+// Asks a server for tokens, any number of times at once. Give each task a clone
+// of it.
+@concurrent.Transferable()
+struct Handle {
+    config Config
+    web fetch.Handle
+
+    // Returns another handle to the same server.
+    fn Clone(self) Handle {
+        Handle { config = self.config.Copy() web = self.web.Clone() }
+    }
+
+    // Begins a login, as the function `Begin` does.
+    fn Begin(self, scopes String) Login {
+        Begin(self.config, scopes, uri.NewQuery())
+    }
+
+    // Ends a login with the address that the person came back to, and gets the
+    // token.
+    fn End(self, login Login, address String) Task<Result<Token, Error>> {
+        var fields = uri.NewQuery()
+        match login.Code(address, self.config.Server) {
+            Ok(code): fields.Add("code", code)
+            Err(reason): {
+                return spawn refuse($reason)
+            }
+        }
+        if self.config.Redirect != "" {
+            fields.Add("redirect_uri", self.config.Redirect)
+        }
+        fields.Add("code_verifier", login.Verifier)
+        self.Grant("authorization_code", fields)
+    }
+
+    // Gets a new token for one that ended. Some servers give another refresh
+    // token too and refuse the old one from then on, so keep the new token.
+    fn Refresh(self, token Token) Task<Result<Token, Error>> {
+        if token.Refresh == "" {
+            const reason Error = .Expired
+            return spawn refuse($reason)
+        }
+        var fields = uri.NewQuery()
+        fields.Add("refresh_token", token.Refresh)
+        const asking = self.Grant("refresh_token", fields)
+        spawn renew($asking, text.Copy(token.Refresh), text.Copy(token.Scopes))
+    }
+
+    // Gets a token for the program itself, without any person.
+    fn Own(self, scopes String) Task<Result<Token, Error>> {
+        var fields = uri.NewQuery()
+        if scopes != "" {
+            fields.Add("scope", scopes)
+        }
+        self.Grant("client_credentials", fields)
+    }
+
+    // Gets a token in another way, whose name the server knows, such as
+    // `urn:ietf:params:oauth:grant-type:jwt-bearer`.
+    fn Grant(
+        self,
+        kind String,
+        fields uri.Query
+    ) Task<Result<Token, Error>> {
+        var all = uri.NewQuery()
+        all.Add("grant_type", kind)
+        fields.Each(fn(name String, value String) void capture(&all) {
+            all.Add(name, value)
+        })
+        const address = text.Copy(self.config.Server.Token)
+        spawn get(self.Clone(), $address, $all)
+    }
+
+    // Begins a login on another device, for programs without a page of their
+    // own. Show the person the code and the address, and wait then.
+    fn BeginDevice(self, scopes String) Task<Result<Device, Error>> {
+        var fields = uri.NewQuery()
+        fields.Add("client_id", self.config.Id)
+        if scopes != "" {
+            fields.Add("scope", scopes)
+        }
+        spawn device(self.Clone(), $fields)
+    }
+
+    // Waits until the person has agreed on the other device. Dropping the task
+    // ends the wait.
+    fn EndDevice(self, $device Device) Task<Result<Token, Error>> {
+        spawn await(self.Clone(), $device)
+    }
+
+    // Gives a token back, so that nobody can use it any more. Without its
+    // refresh token a token often ends too.
+    fn Revoke(self, token String) Task<Result<void, Error>> {
+        var fields = uri.NewQuery()
+        fields.Add("token", token)
+        spawn revoke(self.Clone(), $fields)
+    }
+
+    // Asks about a token. Its field `active` tells whether it is good. This is
+    // for services that get tokens from others.
+    fn Introspect(self, token String) Task<Result<jsontree.Document, Error>> {
+        var fields = uri.NewQuery()
+        fields.Add("token", token)
+        const address = text.Copy(self.config.Server.Introspect)
+        spawn ask(self.Clone(), $address, $fields)
+    }
+}
+
+// A login on another device that has begun.
+@concurrent.Transferable()
+struct Device {
+    // Holds the code that the person types there.
+    Code String
+    // Holds the address of the page to open there.
+    Address String
+    // Holds an address with the code in it, which suits a square code to scan,
+    // or nothing.
+    Whole String
+    // Holds when the code ends, in seconds since 1970.
+    Expires i64
+    secret String
+    pause i64
+}
+
+// Asks a server over connections that it keeps.
+struct Client {
+    // Asks the server.
+    Handle Handle
+    web own fetch.Client
+
+    // Closes the connections. It waits until all clones of the handle are gone.
+    fn Close($self) Task<void> {
+        const Client { Handle web } = self
+        discard Handle
+        const closing = $web.Close()
+        closing
+    }
+}
+
+// Makes a client. It connects when there is something to ask.
+fn Open(config Config) own Client {
+    const web = fetch.Open(config.Web)
+    const handle = Handle { config = config.Copy() web = web.Handle.Clone() }
+    own Client { Handle = handle web = web }
+}
+
+task refuse($reason Error) Result<Token, Error> {
+    .Err(reason)
+}
+
+// Keeps what the server did not say again.
+task renew(
+    $asking Task<Result<Token, Error>>,
+    $refresh String,
+    $scopes String
+) Result<Token, Error> {
+    const done = $asking.wait()
+    const fresh = done else reason {
+        return .Err(reason)
+    }
+    var token = fresh
+    if token.Refresh == "" {
+        token.Refresh = refresh
+    }
+    if token.Scopes == "" {
+        token.Scopes = scopes
+    }
+    .Ok(token)
+}
+
+// Returns the request that shows who the program is.
+fn requestFor(
+    config Config,
+    address String,
+    fields uri.Query
+) fetch.Request {
+    var all = uri.NewQuery()
+    fields.Each(fn(name String, value String) void capture(&all) {
+        all.Add(name, value)
+    })
+    const isInBody = isBody(config.Proof)
+    if config.Secret == "" || isInBody {
+        all.Set("client_id", config.Id)
+    }
+    if config.Secret != "" && isInBody {
+        all.Set("client_secret", config.Secret)
+    }
+    var out = fetch.Post(
+        address,
+        "application/x-www-form-urlencoded",
+        octets.FromText(all.Text())
+    )
+    out.Headers.Add("Accept", "application/json")
+    if config.Secret != "" && !isInBody {
+        const name = formWord(config.Id) + ":" + formWord(config.Secret)
+        const word = basex.Encode(octets.FromText(name), .Base64)
+        out.Headers.Add("Authorization", "Basic " + word)
+    }
+    // A secret does not follow to other addresses.
+    out.Links = 0
+    out.Limit = 1048576
+    out
+}
+
+fn isBody(proof Proof) bool {
+    match proof {
+        Body: true
+        Header: false
+    }
+}
+
+// Writes a text as it stands in a form.
+fn formWord(value String) String {
+    var one = uri.NewQuery()
+    one.Add("", value)
+    const data = octets.FromText(one.Text())
+    const out = data.Part(1, data.Len()).Text() else {
+        return ""
+    }
+    out
+}
+
+// Asks a server and reads the answer, which is a map.
+task ask(
+    $handle Handle,
+    $address String,
+    $fields uri.Query
+) Result<jsontree.Document, Error> {
+    if address == "" return .Err(.Unsupported)
+    const request = requestFor(handle.config, address, fields)
+    const asking = handle.web.Send($request)
+    const done = $asking.wait()
+    const answer = done else reason {
+        return .Err(.Web(error = reason))
+    }
+    const words = answer.Text() else {
+        return .Err(damaged("it is not a text"))
+    }
+    const found = answerIn(words)
+    const document = found else {
+        return .Err(noAnswer(answer.Status))
+    }
+    const code = textIn(document, "error")
+    // Some servers say that all is well and tell what is wrong inside.
+    if code != "" || !answer.IsFine() {
+        return .Err(.Refused(fault = faultIn(document, answer.Status)))
+    }
+    .Ok(document)
+}
+
+fn faultIn(document jsontree.Document, status u64) Fault {
+    var code = textIn(document, "error")
+    if code == "" {
+        code = "server_error"
+    }
+    Fault {
+        Code = code
+        Words = textIn(document, "error_description")
+        Status = status
+    }
+}
+
+fn noAnswer(status u64) Error {
+    if status >= 200 && status < 300 return damaged("it is not JSON")
+    const fault = Fault { Code = "server_error" Words = "" Status = status }
+    .Refused(fault = fault)
+}
+
+task get(
+    $handle Handle,
+    $address String,
+    $fields uri.Query
+) Result<Token, Error> {
+    const asked = Now()
+    const asking = spawn ask($handle, $address, $fields)
+    const done = $asking.wait()
+    const document = done else reason {
+        return .Err(reason)
+    }
+    tokenIn(document, asked)
+}
+
+task revoke($handle Handle, $fields uri.Query) Result<void, Error> {
+    const address = text.Copy(handle.config.Server.Revoke)
+    if address == "" return .Err(.Unsupported)
+    const request = requestFor(handle.config, address, fields)
+    const asking = handle.web.Send($request)
+    const done = $asking.wait()
+    const answer = done else reason {
+        return .Err(.Web(error = reason))
+    }
+    // The answer is empty when all went well.
+    if answer.IsFine() return .Ok
+    const words = answer.Text() else {
+        return .Err(noAnswer(answer.Status))
+    }
+    const document = answerIn(words) else {
+        return .Err(noAnswer(answer.Status))
+    }
+    .Err(.Refused(fault = faultIn(document, answer.Status)))
+}
+
+task device($handle Handle, $fields uri.Query) Result<Device, Error> {
+    const asked = Now()
+    const address = text.Copy(handle.config.Server.Device)
+    const asking = spawn ask($handle, $address, $fields)
+    const done = $asking.wait()
+    const document = done else reason {
+        return .Err(reason)
+    }
+    const secret = textIn(document, "device_code")
+    const code = textIn(document, "user_code")
+    var page = textIn(document, "verification_uri")
+    if page == "" {
+        // Google calls it like this.
+        page = textIn(document, "verification_url")
+    }
+    if secret == "" || code == "" || page == "" {
+        return .Err(damaged("there is no code"))
+    }
+    var life = numberIn(document, "expires_in")
+    if life <= 0 {
+        life = 600
+    }
+    var pause = numberIn(document, "interval")
+    if pause <= 0 {
+        pause = 5
+    }
+    .Ok(Device {
+        Code = code
+        Address = page
+        Whole = textIn(document, "verification_uri_complete")
+        Expires = asked + life
+        secret = secret
+        pause = pause
+    })
+}
+
+// Asks again and again whether the person has agreed.
+task await($handle Handle, $device Device) Result<Token, Error> {
+    var pause = device.pause
+    while true {
+        const rest = time.Seconds(octets.Unsigned(pause))
+        const resting = stream.Rest(rest)
+        const isAwake = $resting.wait()
+        if !isAwake return .Err(.Gone)
+        if Now() >= device.Expires return .Err(.Late)
+        var fields = uri.NewQuery()
+        fields.Add("device_code", device.secret)
+        const kind = "urn:ietf:params:oauth:grant-type:device_code"
+        const asking = handle.Grant(kind, fields)
+        const done = $asking.wait()
+        match done {
+            Ok(token): {
+                return .Ok(token)
+            }
+            Err(reason): {
+                if IsRefused(reason, "slow_down") {
+                    pause += 5
+                    continue
+                }
+                if IsRefused(reason, "expired_token") return .Err(.Late)
+                if !mayGoOn(reason) return .Err(reason)
+            }
+        }
+    }
+    .Err(.Late)
+}
+
+// Tells whether the next question may go better.
+fn mayGoOn(reason Error) bool {
+    match reason {
+        Refused(fault): {
+            fault.Code == "authorization_pending"
+        }
+        Web(error): true
+        _: false
+    }
+}

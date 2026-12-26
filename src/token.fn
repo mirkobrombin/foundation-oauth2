@@ -1,0 +1,155 @@
+package oauth2
+
+import jsontree
+import octets
+import std.concurrent
+import std.parse
+import std.text
+import std.time
+import uri
+
+// What a server gave to a program, so that it can do something for somebody.
+@concurrent.Transferable()
+struct Token {
+    // Holds the token that goes with each question to the service.
+    Access String
+    // Holds how it is sent, which is nearly always `Bearer`.
+    Kind String
+    // Holds the token that gets a new one later, or nothing.
+    Refresh String
+    // Holds what it allows, with blanks between, when the server tells.
+    Scopes String
+    // Holds when it ends, in seconds since 1970, or zero when the server does
+    // not tell.
+    Expires i64
+    // Holds the whole answer as JSON, which may have more in it, such as an
+    // `id_token`.
+    Raw String
+
+    // Returns the same token again.
+    fn Copy(self) Token {
+        Token {
+            Access = text.Copy(self.Access)
+            Kind = text.Copy(self.Kind)
+            Refresh = text.Copy(self.Refresh)
+            Scopes = text.Copy(self.Scopes)
+            Expires = self.Expires
+            Raw = text.Copy(self.Raw)
+        }
+    }
+
+    // Tells whether the token is still good after some seconds. Leave some time
+    // for the way to the service.
+    fn IsFresh(self, seconds i64) bool {
+        self.Expires == 0 || self.Expires > Now() + seconds
+    }
+
+    // Returns the value for the line `Authorization` of a request.
+    fn Header(self) String {
+        // Some servers write it with a small letter, which services refuse.
+        if self.Kind == "bearer" || self.Kind == "" {
+            return "Bearer " + self.Access
+        }
+        self.Kind + " " + self.Access
+    }
+
+    // Returns another text of the answer, such as `id_token`, or nothing.
+    fn Extra(self, name String) String {
+        const document = jsontree.Parse(self.Raw) else {
+            return ""
+        }
+        textIn(document, name)
+    }
+}
+
+// Returns the seconds since 1970.
+fn Now() i64 {
+    octets.Signed(time.Now().Unix())
+}
+
+fn textIn(document jsontree.Document, name String) String {
+    const node = document.Field(document.Root(), name) else {
+        return ""
+    }
+    const out = document.AsString(node) else {
+        return ""
+    }
+    out
+}
+
+// Returns a number, which some servers write as a text.
+fn numberIn(document jsontree.Document, name String) i64 {
+    const node = document.Field(document.Root(), name) else {
+        return 0
+    }
+    match document.AsInteger(node) {
+        Some(number): {
+            return number
+        }
+        None: {}
+    }
+    const number = parse.U64(textIn(document, name)) else {
+        return 0
+    }
+    if number > 9007199254740991 return 0
+    octets.Signed(number)
+}
+
+fn isMap(document jsontree.Document) bool {
+    match document.Kind(document.Root()) {
+        Map: true
+        _: false
+    }
+}
+
+// Reads an answer. It is JSON, but some old servers write it like a form.
+fn answerIn(words String) Option<jsontree.Document> {
+    const document = jsontree.Parse(words) else {
+        return formIn(words)
+    }
+    if !isMap(document) return .None
+    .Some(document)
+}
+
+fn formIn(words String) Option<jsontree.Document> {
+    if !text.Contains(words, "=") || text.Contains(words, "<") return .None
+    var to = jsontree.NewWriter()
+    to.StartMap()
+    uri.ParseQuery(words).Each(fn(
+            name String,
+            value String
+        ) void capture(&to) {
+            to.Key(name)
+            to.String(value)
+        })
+    to.End()
+    const whole = to.Finish() else {
+        return .None
+    }
+    const document = jsontree.Parse(whole) else {
+        return .None
+    }
+    .Some(document)
+}
+
+fn tokenIn(
+    document jsontree.Document,
+    asked i64
+) Result<Token, Error> {
+    const access = textIn(document, "access_token")
+    if access == "" return .Err(damaged("there is no token"))
+    var expires = numberIn(document, "expires_in")
+    if expires > 0 {
+        expires += asked
+    } else {
+        expires = 0
+    }
+    .Ok(Token {
+        Access = access
+        Kind = textIn(document, "token_type")
+        Refresh = textIn(document, "refresh_token")
+        Scopes = textIn(document, "scope")
+        Expires = expires
+        Raw = document.Text()
+    })
+}

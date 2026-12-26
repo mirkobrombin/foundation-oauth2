@@ -1,0 +1,350 @@
+package oauth2
+
+import fakeserver
+import fetch
+import octets
+import std.format
+import std.text
+import uri
+
+fn whole(token Token) String {
+    token.Header() + "|" + token.Refresh + "|" + token.Scopes + "|" +
+        format.I64(token.Expires)
+}
+
+fn told(outcome Result<Token, Error>) String {
+    match outcome {
+        Ok(token): token.Access + "|" + token.Refresh + "|" + token.Scopes
+        Err(reason): Reason(reason)
+    }
+}
+
+fn coded(outcome Result<String, Error>) String {
+    match outcome {
+        Ok(code): text.Copy(code)
+        Err(reason): Reason(reason)
+    }
+}
+
+fn known() Server {
+    var out = NewServer("https://a.example/in?x=1", "https://a.example/token")
+    out.Issuer = "https://a.example"
+    out
+}
+
+fn sample() Login {
+    Login { Address = "" State = "s1" Verifier = "v" }
+}
+
+test "a login has an address" {
+    const back = "https://my.example/back?a=b"
+    var more = uri.NewQuery()
+    more.Add("prompt", "consent")
+    const config = NewConfig(known(), "me & you", "", back)
+    const login = Begin(config, "read write", more)
+    const start = "https://a.example/in?x=1&response_type=code&client_id=" +
+        "me+%26+you&redirect_uri=https%3A%2F%2Fmy.example%2Fback%3Fa%3Db&" +
+        "scope=read+write&state=" + login.State + "&code_challenge=" +
+        challengeOf(login.Verifier) + "&code_challenge_method=S256&" +
+        "prompt=consent"
+    expect(login.Address == start)
+    expect(text.ByteLen(login.State) == 43 && login.State != login.Verifier)
+    // This is the example of RFC 7636.
+    expect(challengeOf("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") ==
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+}
+
+test "only the right person comes back" {
+    const login = sample()
+    const server = known()
+    const good = [
+        "https://my.example/back?code=c%2F1&state=s1#x", "code=c/1&state=s1",
+        "/back?state=s1&code=c%2f1&iss=https%3A%2F%2Fa.example"
+    ]
+    for address in good {
+        expect(coded(login.Code(address, server)) == "c/1")
+    }
+    const bad = [
+        "", "code=c", "code=c&state=", "code=c&state=s2", "state=s1",
+        "code=c&state=s1&iss=https://b.example", "error=x&state=s"
+    ]
+    for address in bad {
+        const reason = coded(login.Code(address, server))
+        expect(text.StartsWith(reason, "the login cannot be trusted: "))
+    }
+    const no = "error=access_denied&error_description=not+now&state=s1"
+    expect(coded(login.Code(no, server)) ==
+        "the server said no: access_denied, not now")
+    const none = Login { Address = "" State = "" Verifier = "" }
+    expect(text.StartsWith(
+            coded(none.Code("code=c&state=", server)),
+            "the login cannot be trusted"
+        ))
+}
+
+fn read(words String) String {
+    const document = answerIn(words) else {
+        return "nothing"
+    }
+    match tokenIn(document, 1000) {
+        Ok(token): whole(token)
+        Err(reason): Reason(reason)
+    }
+}
+
+test "answers are read" {
+    expect(read("{\"access_token\":\"a\",\"token_type\":\"bearer\"," +
+            "\"expires_in\":3600,\"refresh_token\":\"r\",\"scope\":\"x y\"}") ==
+        "Bearer a|r|x y|4600")
+    expect(read("{\"access_token\":\"a\",\"token_type\":\"DPoP\"," +
+            "\"expires_in\":\"60\"}") == "DPoP a|||1060")
+    expect(read("access_token=a%20b&scope=repo%2Cgist&token_type=bearer") ==
+        "Bearer a b||repo,gist|0")
+    expect(read("{\"access_token\":\"a\",\"expires_in\":-5}") == "Bearer a|||0")
+    expect(read("{}") == "the answer is wrong: there is no token")
+    expect(read("<a href=\"x\">") == "nothing" && read("[1]") == "nothing")
+}
+
+test "tokens know when they end" {
+    var token = Token {
+        Access = "a"
+        Kind = ""
+        Refresh = ""
+        Scopes = ""
+        Expires = 0
+        Raw = "{\"id_token\":\"i\"}"
+    }
+    expect(token.IsFresh(1000000) && token.Extra("id_token") == "i")
+    token.Expires = Now() + 100
+    expect(token.IsFresh(50) && !token.IsFresh(150))
+    expect(token.Extra("none") == "")
+}
+
+test "secrets are sent as servers want them" {
+    const no = uri.NewQuery()
+    var config = NewConfig(known(), "a b", "c:d", "")
+    const first = requestFor(config, "https://a.example/token", no)
+    const line = first.Headers.At("Authorization") else {
+        panic("no line")
+    }
+    // These are the bytes of `a+b:c%3Ad`.
+    expect(line == "Basic YStiOmMlM0Fk" && bodyOf(first) == "")
+    config.Proof = .Body
+    const second = requestFor(config, "https://a.example/token", no)
+    expect(bodyOf(second) == "client_id=a+b&client_secret=c%3Ad")
+    expect(second.Headers.At("Authorization").IsNone())
+    const open = NewConfig(known(), "a", "", "")
+    const third = requestFor(open, "https://a.example/token", no)
+    expect(bodyOf(third) == "client_id=a" && third.Links == 0)
+}
+
+fn bodyOf(request fetch.Request) String {
+    bodyIn(request.Body)
+}
+
+fn bodyIn(body fetch.Body) String {
+    match body {
+        Whole(data): wordsOf(data)
+        _: "?"
+    }
+}
+
+fn wordsOf(data octets.Octets) String {
+    const words = data.Text() else {
+        return "?"
+    }
+    words
+}
+
+fn started($script fakeserver.Script) fakeserver.Server {
+    const out = fakeserver.Start($script) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn finished($server fakeserver.Server) void {
+    const fakeserver.Server { Host Port Done } = server
+    const missed = $Done.wait()
+    if missed != "" {
+        panic(missed)
+    }
+}
+
+// Adds a question that a server waits for, and its answer.
+fn answering(
+    &script fakeserver.Script,
+    form String,
+    status String,
+    body String
+) void {
+    script.ExpectText("POST /token HTTP/1.1\r\nHost: ")
+    // The host with its port, whose digits are five.
+    script.Skip(15)
+    script.ExpectText(
+        "\r\nUser-Agent: foundation-fetch\r\n" +
+        "Content-Type: application/x-www-form-urlencoded\r\n" +
+        "Accept: application/json\r\nAuthorization: Basic aWQ6c2VjcmV0\r\n" +
+        "Content-Length: " + format.U64(text.ByteLen(form)) + "\r\n\r\n" + form
+    )
+    script.SendText(
+        "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: " +
+        format.U64(text.ByteLen(body)) + "\r\n\r\n" + body
+    )
+    script.Leave()
+}
+
+fn tokenWords(access String, more String) String {
+    "{\"access_token\":\"" + access + "\",\"expires_in\":3600" + more + "}"
+}
+
+fn clientFor(port u64) own Client {
+    const top = "http://127.0.0.1:" + format.U64(port)
+    var server = NewServer(top + "/in", top + "/token")
+    server.Device = top + "/token"
+    server.Revoke = top + "/token"
+    Open(NewConfig(server, "id", "secret", "https://my.example/back"))
+}
+
+fn old() Token {
+    Token {
+        Access = "a0"
+        Kind = "Bearer"
+        Refresh = "r0"
+        Scopes = "x"
+        Expires = 1
+        Raw = "{}"
+    }
+}
+
+test "a login ends with a token" {
+    var script = fakeserver.NewScript()
+    const form = "grant_type=authorization_code&code=c&redirect_uri=" +
+        "https%3A%2F%2Fmy.example%2Fback&code_verifier=v"
+    answering(&script, form, "200 OK", tokenWords("a1", ""))
+    const refused = "{\"error\":\"invalid_grant\"}"
+    answering(&script, form, "200 OK", refused)
+    answering(&script, form, "502 Bad Gateway", "<html>")
+    answering(&script, form, "200 OK", "<html>")
+    const server = started($script)
+    const client = clientFor(server.Port)
+    const wanted = [
+        "a1||", "the server said no: invalid_grant",
+        "the server said no: server_error",
+        "the answer is wrong: it is not JSON"
+    ]
+    for words in wanted {
+        const asking = client.Handle.End(sample(), "?code=c&state=s1")
+        const done = $asking.wait()
+        expect(told(done) == words)
+    }
+    const forging = client.Handle.End(sample(), "?code=c&state=s2")
+    const forgery = $forging.wait()
+    expect(text.StartsWith(told(forgery), "the login cannot be trusted"))
+    const closing = $client.Close()
+    $closing.wait()
+    finished($server)
+}
+
+test "a token is renewed once for all" {
+    var script = fakeserver.NewScript()
+    const first = "grant_type=refresh_token&refresh_token=r0"
+    const second = "grant_type=refresh_token&refresh_token=r1"
+    const down = "{\"error\":\"temporarily_unavailable\"}"
+    answering(&script, first, "503 Service Unavailable", down)
+    const fresh = tokenWords("a1", ",\"refresh_token\":\"r1\"")
+    answering(&script, first, "200 OK", fresh)
+    answering(&script, second, "200 OK", tokenWords("a2", ""))
+    const server = started($script)
+    const client = clientFor(server.Port)
+    const keeper = client.Handle.Keep(old())
+    const failing = keeper.Source.Token()
+    const failed = $failing.wait()
+    expect(told(failed) == "the server said no: temporarily_unavailable")
+    const one = keeper.Source.Token()
+    const two = keeper.Source.Token()
+    const left = $one.wait()
+    const right = $two.wait()
+    expect(told(left) == "a1|r1|x" && told(right) == "a1|r1|x")
+    // The first one that was refused gets another, and the next takes that.
+    var refused = old()
+    refused.Access = "a1"
+    const third = keeper.Source.Other(refused)
+    const fourth = keeper.Source.Other(refused)
+    const next = $third.wait()
+    const last = $fourth.wait()
+    expect(told(next) == "a2|r1|x" && told(last) == "a2|r1|x")
+    const closing = $keeper.Close()
+    $closing.wait()
+    const leaving = $client.Close()
+    $leaving.wait()
+    finished($server)
+}
+
+test "a token needs something to be renewed with" {
+    const client = clientFor(1)
+    var token = old()
+    token.Refresh = ""
+    const asking = client.Handle.Refresh(token)
+    const done = $asking.wait()
+    expect(told(done) == "the token is too old")
+    const closing = $client.Close()
+    $closing.wait()
+}
+
+test "other devices can agree" {
+    var script = fakeserver.NewScript()
+    answering(
+        &script, "client_id=id&scope=x", "200 OK",
+        "{\"device_code\":\"d\",\"user_code\":\"AB-CD\",\"interval\":1," +
+        "\"verification_url\":\"https://a.example/tv\",\"expires_in\":60}"
+    )
+    const form = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3A" +
+        "device_code&device_code=d"
+    const wait = "{\"error\":\"authorization_pending\"}"
+    answering(&script, form, "400 Bad Request", wait)
+    answering(&script, form, "200 OK", tokenWords("a1", ""))
+    const server = started($script)
+    const client = clientFor(server.Port)
+    const beginning = client.Handle.BeginDevice("x")
+    const begun = $beginning.wait()
+    const device = begun else reason {
+        panic(Reason(reason))
+    }
+    expect(device.Code == "AB-CD" && device.Address == "https://a.example/tv")
+    const waiting = client.Handle.EndDevice($device)
+    const done = $waiting.wait()
+    expect(told(done) == "a1||")
+    const closing = $client.Close()
+    $closing.wait()
+    finished($server)
+}
+
+test "tokens are given back" {
+    var script = fakeserver.NewScript()
+    answering(&script, "token=a1", "200 OK", "")
+    const no = "{\"error\":\"unsupported_token_type\"}"
+    answering(&script, "token=a1", "400 Bad Request", no)
+    const server = started($script)
+    const client = clientFor(server.Port)
+    const wanted = ["ok", "the server said no: unsupported_token_type"]
+    for words in wanted {
+        const asking = client.Handle.Revoke("a1")
+        const done = $asking.wait()
+        const out = match done {
+            Ok: "ok"
+            Err(reason): Reason(reason)
+        }
+        expect(out == words)
+    }
+    const asking = client.Handle.Introspect("a1")
+    const none = $asking.wait()
+    match none {
+        Ok(document): expect(false)
+        Err(reason): expect(Reason(reason) ==
+            "the server has no address for this")
+    }
+    const closing = $client.Close()
+    $closing.wait()
+    finished($server)
+}

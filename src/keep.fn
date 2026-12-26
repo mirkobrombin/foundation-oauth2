@@ -1,0 +1,148 @@
+package oauth2
+
+import std.concurrent
+import std.text
+
+// Gives a token that is good, and gets a new one when it is about to end. Give
+// each task a clone of it. However many ask at the same time, the server is
+// asked only once.
+@concurrent.Transferable()
+struct Source {
+    asks Sender<question>
+
+    // Returns another source with the same token.
+    fn Clone(self) Source {
+        Source { asks = self.asks.clone() }
+    }
+
+    // Returns a token that is good for a while. Keep it somewhere when its
+    // refresh token has changed.
+    fn Token(self) Task<Result<Token, Error>> {
+        spawn answer(self.asks.clone(), "")
+    }
+
+    // Returns another token than one that a service refused, although it should
+    // have been good.
+    fn Other(self, refused Token) Task<Result<Token, Error>> {
+        spawn answer(self.asks.clone(), text.Copy(refused.Access))
+    }
+}
+
+// Holds a token as long as a program needs one.
+struct Keeper {
+    // Gives the token.
+    Source Source
+    keeping Task<void>
+
+    // Ends it. It waits until all clones of the source are gone.
+    fn Close($self) Task<void> {
+        const Keeper { Source keeping } = self
+        discard Source
+        keeping
+    }
+}
+
+@concurrent.Transferable()
+struct question {
+    refused String
+    reply Sender<outcome>
+}
+
+@concurrent.Transferable()
+struct outcome {
+    result Result<Token, Error>
+}
+
+methods Handle {
+    // Holds a token of a person, which needs a refresh token.
+    fn Keep(self, token Token) own Keeper {
+        hold(self, token, false)
+    }
+
+    // Holds a token for the program itself, as `Own` gets it. The first one
+    // comes when somebody asks for it.
+    fn KeepOwn(self, scopes String) own Keeper {
+        const none = Token {
+            Access = ""
+            Kind = ""
+            Refresh = ""
+            Scopes = text.Copy(scopes)
+            Expires = 1
+            Raw = "{}"
+        }
+        hold(self, none, true)
+    }
+}
+
+fn hold(handle Handle, token Token, isOwn bool) own Keeper {
+    const Channel { sender receiver } = channel<question>(16)
+    own Keeper {
+        Source = Source { asks = sender }
+        keeping = spawn keep(handle.Clone(), token.Copy(), isOwn, $receiver)
+    }
+}
+
+task answer(
+    $asks Sender<question>,
+    $refused String
+) Result<Token, Error> {
+    const Channel { sender receiver } = channel<outcome>(1)
+    const sent = asks.send(question { refused = refused reply = sender })
+    sent else {
+        return .Err(.Gone)
+    }
+    const reply = receiver.receive() else {
+        return .Err(.Gone)
+    }
+    const outcome { result } = reply
+    result
+}
+
+task keep(
+    $handle Handle,
+    $first Token,
+    isOwn bool,
+    $asks Receiver<question>
+) void {
+    var token = first
+    while true {
+        const next = asks.receive() else {
+            break
+        }
+        const question { refused reply } = next
+        const isRefused = refused != "" && refused == token.Access
+        if token.IsFresh(60) && !isRefused {
+            // Whoever asked may be gone.
+            discard reply.send(outcome { result = .Ok(token.Copy()) })
+            continue
+        }
+        const asking = another(handle, token, isOwn)
+        const done = $asking.wait()
+        match done {
+            Ok(fresh): {
+                token = fresh
+                // The same as above.
+                discard reply.send(outcome { result = .Ok(token.Copy()) })
+            }
+            Err(reason): {
+                // The old one may do for the last minute.
+                if token.IsFresh(1) && !isRefused {
+                    // The same as above.
+                    discard reply.send(outcome { result = .Ok(token.Copy()) })
+                    continue
+                }
+                // The same as above.
+                discard reply.send(outcome { result = .Err(reason) })
+            }
+        }
+    }
+}
+
+fn another(
+    handle Handle,
+    token Token,
+    isOwn bool
+) Task<Result<Token, Error>> {
+    if isOwn return handle.Own(token.Scopes)
+    handle.Refresh(token)
+}
